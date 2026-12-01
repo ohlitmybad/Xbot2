@@ -10,11 +10,11 @@
     "All positions": 0.09
   },
   "league": {
-    "Top 5 Leagues": 0.4859,
-    "Top 7 Leagues": 0.2778,
+    "Top 5 Leagues": 0.4909,
+    "Top 7 Leagues": 0.2808,
     "Premier League": 0.0734,
-    "All Leagues": 0.1104,
-    "La Liga": 0.0525
+    "All Leagues": 0.1004,
+    "La Liga": 0.0545
   },
   "age": {
     "Age": 0.7,
