@@ -1465,12 +1465,35 @@ def _resolve_channel_ids(api_key: str) -> Dict[str, str]:
     return out
 
 
-def _upload_image_to_host(local_path: str) -> str:
+def _verify_hosted_image_url(url: str, timeout: int = 15) -> None:
+    """Ensure the hosted image URL is publicly fetchable before handing it to Buffer."""
+    import requests as _requests
+
+    try:
+        resp = _requests.get(url, timeout=timeout, stream=True, allow_redirects=True)
+    except _requests.RequestException as exc:
+        raise RuntimeError(f"hosted image URL not reachable: {exc}") from exc
+
+    content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if resp.status_code != 200:
+        raise RuntimeError(
+            f"hosted image URL returned HTTP {resp.status_code} ({content_type or 'no type'})"
+        )
+    if not content_type.startswith("image/"):
+        raise RuntimeError(
+            f"hosted image URL Content-Type is {content_type!r}, expected image/*"
+        )
+
+    chunk = next(resp.iter_content(64 * 1024), b"")
+    resp.close()
+    if len(chunk) < 100:
+        raise RuntimeError(f"hosted image URL body too small ({len(chunk)} bytes)")
+
+
+def _upload_image_to_host(local_path: str, max_attempts: int = 3) -> str:
     """Upload a local image to ImgBB and return a stable public HTTPS URL.
 
-    Buffer fetches media at publish time, so the host must stay publicly
-    reachable. Litterbox/catbox returns 412 and drops scheduled posts.
-    Requires IMGBB_API_KEY env var (same host as Content Creator).
+    Verifies the returned URL is readable; re-uploads on verification failure.
     """
     import requests as _requests
 
@@ -1485,43 +1508,60 @@ def _upload_image_to_host(local_path: str) -> str:
     with open(abs_path, "rb") as f:
         image_b64 = base64.b64encode(f.read()).decode("ascii")
 
-    resp = _requests.post(
-        "https://api.imgbb.com/1/upload",
-        data={"key": api_key, "image": image_b64},
-        timeout=120,
-    )
-    try:
-        payload = resp.json()
-    except ValueError:
-        resp.raise_for_status()
-        raise RuntimeError(
-            f"ImgBB upload failed: unexpected response ({resp.status_code})"
+    last_err: Optional[BaseException] = None
+    for attempt in range(1, max_attempts + 1):
+        resp = _requests.post(
+            "https://api.imgbb.com/1/upload",
+            data={"key": api_key, "image": image_b64},
+            timeout=120,
         )
+        try:
+            payload = resp.json()
+        except ValueError:
+            resp.raise_for_status()
+            raise RuntimeError(
+                f"ImgBB upload failed: unexpected response ({resp.status_code})"
+            )
 
-    if resp.status_code >= 400 or not payload.get("success"):
-        err = (
-            payload.get("error")
-            or payload.get("status_txt")
-            or payload.get("data")
-            or resp.text
-        )
-        if isinstance(err, dict):
-            err = err.get("message") or err.get("error") or err
-        raise RuntimeError(f"ImgBB upload failed: {err}")
+        if resp.status_code >= 400 or not payload.get("success"):
+            err = (
+                payload.get("error")
+                or payload.get("status_txt")
+                or payload.get("data")
+                or resp.text
+            )
+            if isinstance(err, dict):
+                err = err.get("message") or err.get("error") or err
+            raise RuntimeError(f"ImgBB upload failed: {err}")
 
-    data = payload.get("data") or {}
-    url = (
-        (data.get("image") or {}).get("url")
-        or data.get("url")
-        or data.get("display_url")
-        or ""
-    )
-    url = url.strip()
-    if not url.startswith("http"):
-        raise RuntimeError(f"ImgBB upload failed: no public URL in response ({payload})")
-    if url.startswith("http://"):
-        url = "https://" + url[len("http://"):]
-    return url
+        data = payload.get("data") or {}
+        url = (
+            (data.get("image") or {}).get("url")
+            or data.get("url")
+            or data.get("display_url")
+            or ""
+        ).strip()
+        if not url.startswith("http"):
+            raise RuntimeError(f"ImgBB upload failed: no public URL in response ({payload})")
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://"):]
+
+        try:
+            _verify_hosted_image_url(url)
+            if attempt > 1:
+                print(f"ImgBB URL verified on attempt {attempt}: {url}")
+            return url
+        except RuntimeError as exc:
+            last_err = exc
+            print(f"ImgBB URL not readable (attempt {attempt}/{max_attempts}): {exc}")
+            if attempt < max_attempts:
+                time.sleep(2)
+
+    raise RuntimeError(f"ImgBB URL not readable after {max_attempts} uploads: {last_err}")
+
+
+def _buffer_image_unreadable(exc: BaseException) -> bool:
+    return "could not be read from its url" in str(exc).lower()
 
 
 def schedule_twitter_post_via_buffer(
@@ -1547,13 +1587,14 @@ def schedule_twitter_post_via_buffer(
 
     channels = _resolve_channel_ids(api_key)
 
-    image_url = _upload_image_to_host(image_path)
-    print(f"Image uploaded: {image_url}")
+    def _make_assets(image_url: str) -> List[Dict[str, Any]]:
+        image_asset: Dict[str, Any] = {"image": {"url": image_url}}
+        if alt_text:
+            image_asset["image"]["metadata"] = {"altText": alt_text}
+        return [image_asset]
 
-    image_asset = {"image": {"url": image_url}}
-    if alt_text:
-        image_asset["image"]["metadata"] = {"altText": alt_text}
-    assets = [image_asset]
+    assets = _make_assets(_upload_image_to_host(image_path))
+    print(f"Image uploaded: {assets[0]['image']['url']}")
 
     due_at = (datetime.now(tz=timezone.utc) + timedelta(minutes=schedule_minutes)).strftime(
         "%Y-%m-%dT%H:%M:%S.000Z"
@@ -1568,7 +1609,9 @@ def schedule_twitter_post_via_buffer(
     }
     """
 
-    def _create(channel_id: str, service: str, metadata: Optional[Dict[str, Any]] = None) -> None:
+    def _create_once(
+        channel_id: str, service: str, metadata: Optional[Dict[str, Any]] = None
+    ) -> None:
         input_var: Dict[str, Any] = {
             "text": post_text,
             "channelId": channel_id,
@@ -1605,19 +1648,49 @@ def schedule_twitter_post_via_buffer(
         else:
             raise RuntimeError(f"Buffer API ({service}): unexpected response: {result}")
 
-    twitter_meta: Dict[str, Any] = {}
-    if reply_text:
-        twitter_meta["twitter"] = {
-            "thread": [
-                {"text": post_text, "assets": assets},
-                {"text": reply_text, "assets": []},
-            ]
+    def _create(
+        channel_id: str,
+        service: str,
+        metadata_builder: Optional[Any] = None,
+        max_attempts: int = 3,
+    ) -> None:
+        nonlocal assets
+        last_err: Optional[BaseException] = None
+        for attempt in range(1, max_attempts + 1):
+            metadata = metadata_builder(assets) if metadata_builder else None
+            try:
+                _create_once(channel_id, service, metadata)
+                return
+            except RuntimeError as exc:
+                last_err = exc
+                if not _buffer_image_unreadable(exc) or attempt >= max_attempts:
+                    raise
+                print(
+                    f"Buffer could not read image URL ({service}) "
+                    f"(attempt {attempt}/{max_attempts}); re-uploading..."
+                )
+                time.sleep(2)
+                assets = _make_assets(_upload_image_to_host(image_path))
+                print(f"Image re-uploaded: {assets[0]['image']['url']}")
+        raise RuntimeError(f"Buffer API error ({service}): {last_err}")
+
+    def _twitter_meta(current_assets: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not reply_text:
+            return None
+        return {
+            "twitter": {
+                "thread": [
+                    {"text": post_text, "assets": current_assets},
+                    {"text": reply_text, "assets": []},
+                ]
+            }
         }
-    _create(channels["twitter"], "twitter", twitter_meta or None)
+
+    _create(channels["twitter"], "twitter", _twitter_meta)
     _create(
         channels["instagram"],
         "instagram",
-        {"instagram": {"type": "post", "shouldShareToFeed": True}},
+        lambda _assets: {"instagram": {"type": "post", "shouldShareToFeed": True}},
     )
 
 
