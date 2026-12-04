@@ -2131,7 +2131,11 @@ class TestUntitled:
             cropped = img.crop((11, 0, width - 11, height - 5))
             cropped.save('screenshot.png')
 
-            metric_label = selected_metric.replace(" per 90", "")
+            # Screenshot stays per 90 for _FORCE_PER90; keep that wording in the tweet.
+            if selected_metric in _FORCE_PER90:
+                metric_label = selected_metric
+            else:
+                metric_label = selected_metric.replace(" per 90", "")
             position_label = selected_position.replace("er", "ers")
             position_label = position_label.replace("ack", "acks")
             position_label = position_label.replace("All positions", "Players")
